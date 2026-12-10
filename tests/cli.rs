@@ -16,6 +16,7 @@ fn run(args: &[&Path]) -> Output {
 #[test]
 fn fixtures() {
     let mut failures = Vec::new();
+    let mut checked = 0;
     for entry in fs::read_dir(tests_dir().join("fixtures")).unwrap() {
         let input = entry.unwrap().path();
         let name = input.file_name().unwrap().to_str().unwrap().to_string();
@@ -23,6 +24,7 @@ fn fixtures() {
             continue;
         };
         let expected = fs::read(input.with_file_name(format!("{case}.expected.csv"))).unwrap();
+        checked += 1;
         let output = run(&[&input]);
         if output.status.code() != Some(0) || output.stdout != expected {
             failures.push(format!(
@@ -33,6 +35,7 @@ fn fixtures() {
             ));
         }
     }
+    assert!(checked > 0, "no fixtures found");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -52,7 +55,7 @@ fn no_argument() {
 fn missing_file() {
     assert_fatal(
         run(&[&tests_dir().join("fatal/does_not_exist.csv")]),
-        "error",
+        "does_not_exist.csv",
     );
 }
 

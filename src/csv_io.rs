@@ -1,16 +1,17 @@
 use std::error::Error;
 use std::io::{Read, Write};
 
-use csv::{ErrorKind, ReaderBuilder, Trim, WriterBuilder};
+use csv::{ReaderBuilder, Trim, WriterBuilder};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
-use crate::engine::Engine;
+use crate::engine::Account;
 use crate::transaction::{RawRecord, RowError, Tx};
 
 type Row = Result<Result<Tx, RowError>, Box<dyn Error>>;
 
 const HEADER: [&str; 4] = ["type", "client", "tx", "amount"];
+const OUTPUT_HEADER: [&str; 5] = ["client", "available", "held", "total", "locked"];
 
 #[derive(Serialize)]
 struct OutputRow {
@@ -21,11 +22,22 @@ struct OutputRow {
     locked: bool,
 }
 
+impl OutputRow {
+    fn new(client: u16, account: &Account) -> Self {
+        OutputRow {
+            client,
+            available: account.available.normalize(),
+            held: account.held.normalize(),
+            total: account.total().normalize(),
+            locked: account.locked,
+        }
+    }
+}
+
 pub fn read(r: impl Read) -> Result<impl Iterator<Item = Row>, Box<dyn Error>> {
     let mut reader = ReaderBuilder::new()
         .trim(Trim::All)
         .flexible(true)
-        .has_headers(true)
         .from_reader(r);
 
     let headers = reader.headers()?.clone();
@@ -43,7 +55,7 @@ pub fn read(r: impl Read) -> Result<impl Iterator<Item = Row>, Box<dyn Error>> {
     Ok(reader.into_records().map(move |result| {
         let record = match result {
             Ok(record) => record,
-            Err(e) if matches!(e.kind(), ErrorKind::Io(_)) => return Err(e.into()),
+            Err(e) if e.is_io_error() => return Err(e.into()),
             Err(e) => return Ok(Err(RowError::Csv(e))),
         };
         if record.len() > 4 {
@@ -56,17 +68,14 @@ pub fn read(r: impl Read) -> Result<impl Iterator<Item = Row>, Box<dyn Error>> {
     }))
 }
 
-pub fn write(w: impl Write, engine: &Engine) -> Result<(), Box<dyn Error>> {
+pub fn write<'a>(
+    w: impl Write,
+    accounts: impl Iterator<Item = (u16, &'a Account)>,
+) -> Result<(), Box<dyn Error>> {
     let mut writer = WriterBuilder::new().has_headers(false).from_writer(w);
-    writer.write_record(["client", "available", "held", "total", "locked"])?;
-    for (&client, account) in &engine.accounts {
-        writer.serialize(OutputRow {
-            client,
-            available: account.available.normalize(),
-            held: account.held.normalize(),
-            total: account.total().normalize(),
-            locked: account.locked,
-        })?;
+    writer.write_record(OUTPUT_HEADER)?;
+    for (client, account) in accounts {
+        writer.serialize(OutputRow::new(client, account))?;
     }
     writer.flush()?;
     Ok(())

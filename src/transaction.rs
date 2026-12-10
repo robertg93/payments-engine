@@ -4,7 +4,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub struct RawRecord {
     #[serde(rename = "type")]
-    kind: String,
+    tx_type: String,
     client: u16,
     tx: u32,
     #[serde(default)]
@@ -58,12 +58,12 @@ impl TryFrom<RawRecord> for Tx {
 
     fn try_from(raw: RawRecord) -> Result<Self, RowError> {
         let RawRecord {
-            kind,
+            tx_type,
             client,
             tx,
             amount,
         } = raw;
-        match kind.as_str() {
+        match tx_type.as_str() {
             "deposit" => Ok(Tx::Deposit {
                 client,
                 tx,
@@ -77,7 +77,7 @@ impl TryFrom<RawRecord> for Tx {
             "dispute" => Ok(Tx::Dispute { client, tx }),
             "resolve" => Ok(Tx::Resolve { client, tx }),
             "chargeback" => Ok(Tx::Chargeback { client, tx }),
-            _ => Err(RowError::UnknownType(kind)),
+            _ => Err(RowError::UnknownType(tx_type)),
         }
     }
 }
@@ -98,12 +98,12 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
-    fn raw(kind: &str, amount: Option<&str>) -> RawRecord {
+    fn raw(tx_type: &str, amount: Option<&str>) -> RawRecord {
         RawRecord {
-            kind: kind.to_string(),
+            tx_type: tx_type.to_string(),
             client: 1,
             tx: 1,
-            amount: amount.map(|a| Decimal::from_str(a).unwrap()),
+            amount: amount.map(dec),
         }
     }
 

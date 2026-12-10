@@ -20,7 +20,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     if args.len() != 2 {
         return Err("usage: payments-engine <transactions.csv>".into());
     }
-    let file = File::open(&args[1])?;
+    let file = File::open(&args[1]).map_err(|e| format!("{}: {e}", args[1]))?;
 
     let mut engine = Engine::default();
     for item in csv_io::read(file)? {
@@ -34,5 +34,5 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    csv_io::write(io::stdout(), &engine)
+    csv_io::write(io::stdout(), engine.accounts())
 }

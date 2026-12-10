@@ -6,7 +6,7 @@ use crate::transaction::Tx;
 
 #[derive(Default)]
 pub struct Engine {
-    pub accounts: BTreeMap<u16, Account>,
+    accounts: BTreeMap<u16, Account>,
     deposits: HashMap<u32, Deposit>,
     seen_tx: HashSet<u32>,
 }
@@ -57,82 +57,102 @@ pub enum TxError {
 }
 
 impl Engine {
+    pub fn accounts(&self) -> impl Iterator<Item = (u16, &Account)> {
+        self.accounts
+            .iter()
+            .map(|(&client, account)| (client, account))
+    }
+
     pub fn process(&mut self, tx: Tx) -> Result<(), TxError> {
         match tx {
-            Tx::Deposit { client, tx, amount } => {
-                let account = self.accounts.entry(client).or_default();
-                if !self.seen_tx.insert(tx) {
-                    return Err(TxError::Duplicate(tx));
-                }
-                if account.locked {
-                    return Err(TxError::Locked(client));
-                }
-                let available = account
-                    .available
-                    .checked_add(amount)
-                    .filter(|a| a.checked_add(account.held).is_some())
-                    .ok_or(TxError::Overflow { tx })?;
-                account.available = available;
-                self.deposits.insert(
-                    tx,
-                    Deposit {
-                        client,
-                        amount,
-                        state: DepositState::Normal,
-                    },
-                );
-            }
-            Tx::Withdrawal { client, tx, amount } => {
-                let account = self.accounts.entry(client).or_default();
-                if !self.seen_tx.insert(tx) {
-                    return Err(TxError::Duplicate(tx));
-                }
-                if account.locked {
-                    return Err(TxError::Locked(client));
-                }
-                if account.available < amount {
-                    return Err(TxError::InsufficientFunds { client, tx });
-                }
-                account.available = account
-                    .available
-                    .checked_sub(amount)
-                    .ok_or(TxError::Overflow { tx })?;
-            }
-            Tx::Dispute { client, tx } => {
-                let account = self.accounts.entry(client).or_default();
-                let deposit = find_deposit(&mut self.deposits, client, tx, DepositState::Normal)?;
-                let available = account.available.checked_sub(deposit.amount);
-                let held = account.held.checked_add(deposit.amount);
-                let (Some(available), Some(held)) = (available, held) else {
-                    return Err(TxError::Overflow { tx });
-                };
-                account.available = available;
-                account.held = held;
-                deposit.state = DepositState::Disputed;
-            }
-            Tx::Resolve { client, tx } => {
-                let account = self.accounts.entry(client).or_default();
-                let deposit = find_deposit(&mut self.deposits, client, tx, DepositState::Disputed)?;
-                let held = account.held.checked_sub(deposit.amount);
-                let available = account.available.checked_add(deposit.amount);
-                let (Some(available), Some(held)) = (available, held) else {
-                    return Err(TxError::Overflow { tx });
-                };
-                account.available = available;
-                account.held = held;
-                deposit.state = DepositState::Resolved;
-            }
-            Tx::Chargeback { client, tx } => {
-                let account = self.accounts.entry(client).or_default();
-                let deposit = find_deposit(&mut self.deposits, client, tx, DepositState::Disputed)?;
-                account.held = account
-                    .held
-                    .checked_sub(deposit.amount)
-                    .ok_or(TxError::Overflow { tx })?;
-                account.locked = true;
-                deposit.state = DepositState::ChargedBack;
-            }
+            Tx::Deposit { client, tx, amount } => self.deposit(client, tx, amount),
+            Tx::Withdrawal { client, tx, amount } => self.withdraw(client, tx, amount),
+            Tx::Dispute { client, tx } => self.dispute(client, tx),
+            Tx::Resolve { client, tx } => self.resolve(client, tx),
+            Tx::Chargeback { client, tx } => self.chargeback(client, tx),
         }
+    }
+
+    fn deposit(&mut self, client: u16, tx: u32, amount: Decimal) -> Result<(), TxError> {
+        let account = self.accounts.entry(client).or_default();
+        if !self.seen_tx.insert(tx) {
+            return Err(TxError::Duplicate(tx));
+        }
+        if account.locked {
+            return Err(TxError::Locked(client));
+        }
+        let available = account
+            .available
+            .checked_add(amount)
+            .ok_or(TxError::Overflow { tx })?;
+        //check if total overflows
+        available
+            .checked_add(account.held)
+            .ok_or(TxError::Overflow { tx })?;
+        account.available = available;
+        self.deposits.insert(
+            tx,
+            Deposit {
+                client,
+                amount,
+                state: DepositState::Normal,
+            },
+        );
+        Ok(())
+    }
+
+    fn withdraw(&mut self, client: u16, tx: u32, amount: Decimal) -> Result<(), TxError> {
+        let account = self.accounts.entry(client).or_default();
+        if !self.seen_tx.insert(tx) {
+            return Err(TxError::Duplicate(tx));
+        }
+        if account.locked {
+            return Err(TxError::Locked(client));
+        }
+        if account.available < amount {
+            return Err(TxError::InsufficientFunds { client, tx });
+        }
+        account.available -= amount;
+        Ok(())
+    }
+
+    fn dispute(&mut self, client: u16, tx: u32) -> Result<(), TxError> {
+        let account = self.accounts.entry(client).or_default();
+        let deposit = find_deposit(&mut self.deposits, client, tx, DepositState::Normal)?;
+        let available = account.available.checked_sub(deposit.amount);
+        let held = account.held.checked_add(deposit.amount);
+        let (Some(available), Some(held)) = (available, held) else {
+            return Err(TxError::Overflow { tx });
+        };
+        account.available = available;
+        account.held = held;
+        deposit.state = DepositState::Disputed;
+        Ok(())
+    }
+
+    fn resolve(&mut self, client: u16, tx: u32) -> Result<(), TxError> {
+        let account = self.accounts.entry(client).or_default();
+        let deposit = find_deposit(&mut self.deposits, client, tx, DepositState::Disputed)?;
+        let held = account.held.checked_sub(deposit.amount);
+        let available = account.available.checked_add(deposit.amount);
+        let (Some(available), Some(held)) = (available, held) else {
+            return Err(TxError::Overflow { tx });
+        };
+        account.available = available;
+        account.held = held;
+        deposit.state = DepositState::Resolved;
+        Ok(())
+    }
+
+    fn chargeback(&mut self, client: u16, tx: u32) -> Result<(), TxError> {
+        let account = self.accounts.entry(client).or_default();
+        let deposit = find_deposit(&mut self.deposits, client, tx, DepositState::Disputed)?;
+        account.held = account
+            .held
+            .checked_sub(deposit.amount)
+            .ok_or(TxError::Overflow { tx })?;
+        account.locked = true;
+        deposit.state = DepositState::ChargedBack;
         Ok(())
     }
 }

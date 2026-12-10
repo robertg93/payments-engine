@@ -108,10 +108,11 @@ src/
   main.rs         main() + run() only
   transaction.rs  RawRecord, Tx, RowError, TryFrom<RawRecord> for Tx
   engine.rs       Engine state, Account, Deposit, TxError, process()
-  csv_io.rs       read(impl Read) / write(impl Write, &Engine)
+  csv_io.rs       read(impl Read) / write(impl Write, accounts iterator)
 tests/
-  cli.rs          fixture-driven tests against the binary
-  fixtures/       X.input.csv + X.expected.csv
+  cli.rs          fixture-driven and exit-code tests against the binary
+  fixtures/       X.input.csv + X.expected.csv, one pair per section of 4.2–4.7 plus the 4.8 fixtures
+  fatal/          inputs for the exit-code tests (empty.csv, wrong_header.csv)
 ```
 
 There is no `lib.rs`. Integration tests run the compiled binary.
@@ -124,13 +125,13 @@ File ──csv::Reader──► RawRecord ──TryFrom──► Tx ──Engine
                     csv io error          RowError      TxError
                       (fatal)          (log, skip)   (log, skip)
 
-after the last row: Engine.accounts (BTreeMap) ──csv::Writer──► stdout
+after the last row: Engine::accounts() (BTreeMap order) ──csv::Writer──► stdout
 ```
 
 - `main()` calls `run()`. On `Err`, it prints the error to stderr and exits `1`.
 - `run() -> Result<(), Box<dyn Error>>`:
-  1. Check the arguments: there must be exactly one.
-  2. Open the file.
+  1. Check the arguments: there must be exactly one. Otherwise return a usage message.
+  2. Open the file. If that fails, the error message includes the file path.
   3. Loop over `csv_io::read(file)`:
      ```rust
      for item in csv_io::read(file)? {
@@ -142,7 +143,7 @@ after the last row: Engine.accounts (BTreeMap) ──csv::Writer──► stdout
          }
      }
      ```
-  4. `csv_io::write(io::stdout(), &engine)?`.
+  4. `csv_io::write(io::stdout(), engine.accounts())`.
 
 ### 3.3 `transaction.rs`
 
@@ -150,7 +151,7 @@ after the last row: Engine.accounts (BTreeMap) ──csv::Writer──► stdout
 #[derive(Deserialize)]
 struct RawRecord {
     #[serde(rename = "type")]
-    kind: String,
+    tx_type: String,
     client: u16,
     tx: u32,
     #[serde(default)]
@@ -177,35 +178,36 @@ enum RowError {
 ```
 
 `TryFrom<RawRecord> for Tx` does the following:
-- It matches `kind` exactly against the 5 type names.
+- It matches `tx_type` exactly against the 5 type names.
 - For deposit and withdrawal, the amount must be `Some`, `> 0`, and `scale() <= 4`.
 - For dispute, resolve and chargeback, the amount is dropped.
 
 ### 3.4 `csv_io.rs`
 
-**`read(r: impl Read) -> Result<impl Iterator<Item = Result<Result<Tx, RowError>, Box<dyn Error>>>, Box<dyn Error>>`**
-- `ReaderBuilder::new().trim(Trim::All).flexible(true).has_headers(true)`.
-- Before streaming, it checks the header: if it's empty, the header is missing (fatal). If it isn't exactly `type,client,tx,amount`, that's fatal too.
+**`read(r: impl Read) -> Result<impl Iterator<Item = Row>, Box<dyn Error>>`**, where `type Row = Result<Result<Tx, RowError>, Box<dyn Error>>`.
+- `ReaderBuilder::new().trim(Trim::All).flexible(true)`. Headers are on by default.
+- Before streaming, it checks the header: if it's empty, it's `missing header` (fatal). If it isn't exactly `HEADER = ["type", "client", "tx", "amount"]`, it's `invalid header` (fatal).
 - It streams with `into_records()`, which reuses nothing across rows and never collects.
   - If `record.len() > 4`, the row gets `RowError::TooManyFields`.
   - Otherwise it calls `record.deserialize::<RawRecord>(Some(&headers))` and then `Tx::try_from`.
-- csv errors are sorted by `err.kind()`. `ErrorKind::Io` is fatal and goes in the outer `Err`. Everything else (deserialize, UTF-8, unequal lengths) becomes `RowError::Csv` in the inner `Err`.
+- csv errors are sorted with `err.is_io_error()`. An I/O error is fatal and goes in the outer `Err`. Everything else (deserialize, UTF-8, unequal lengths) becomes `RowError::Csv` in the inner `Err`.
 
-**`write(w: impl Write, engine: &Engine) -> Result<(), Box<dyn Error>>`**
-- Uses `csv::Writer::from_writer(w)`, which buffers internally, so no `BufWriter` is needed.
-- It writes the header row **explicitly** with `write_record`, so a run with no accounts still prints the header.
-- It serializes one row per account in `BTreeMap` order:
+**`write<'a>(w: impl Write, accounts: impl Iterator<Item = (u16, &'a Account)>) -> Result<(), Box<dyn Error>>`**
+- Uses `WriterBuilder::new().has_headers(false).from_writer(w)`. The writer buffers internally, so no `BufWriter` is needed. Automatic headers are off: `write_record` doesn't stop `serialize` from writing its own header, so leaving them on would print the header twice.
+- It writes `OUTPUT_HEADER = ["client", "available", "held", "total", "locked"]` **explicitly** with `write_record`, so a run with no accounts still prints the header.
+- It serializes one row per account, in the iterator's order (client id order):
   ```rust
   struct OutputRow { client: u16, available: Decimal, held: Decimal, total: Decimal, locked: bool }
+  impl OutputRow { fn new(client: u16, account: &Account) -> Self }
   ```
-  Each amount is passed through `.normalize()`.
+  `OutputRow::new` passes each amount through `.normalize()`.
 - It ends with an explicit `writer.flush()?`, so write errors aren't hidden by `Drop`.
 
 ### 3.5 `engine.rs`
 
 ```rust
 struct Engine {
-    accounts: BTreeMap<u16, Account>,   // sorted output for free
+    accounts: BTreeMap<u16, Account>,   // private; sorted output for free
     deposits: HashMap<u32, Deposit>,    // successful deposits only (dispute targets)
     seen_tx:  HashSet<u32>,             // every deposit/withdrawal id ever seen
 }
@@ -228,17 +230,30 @@ enum TxError {
 }
 ```
 
-**`process(&mut self, tx: Tx) -> Result<(), TxError>`**. The engine never logs. Every path first runs `accounts.entry(client).or_default()`.
+**`accounts(&self) -> impl Iterator<Item = (u16, &Account)>`** iterates the accounts in client id order.
+
+**`process(&mut self, tx: Tx) -> Result<(), TxError>`** only dispatches to one private method per type:
+```rust
+match tx {
+    Tx::Deposit { client, tx, amount } => self.deposit(client, tx, amount),
+    Tx::Withdrawal { client, tx, amount } => self.withdraw(client, tx, amount),
+    Tx::Dispute { client, tx } => self.dispute(client, tx),
+    Tx::Resolve { client, tx } => self.resolve(client, tx),
+    Tx::Chargeback { client, tx } => self.chargeback(client, tx),
+}
+```
+The engine never logs. Every method first runs `accounts.entry(client).or_default()`. Dispute, resolve and chargeback look up the deposit with a shared `find_deposit` helper (`NotFound` → `ClientMismatch` → `InvalidState`).
 
 | Tx           | Checks, in order                                                                              | On success                                           |
 |--------------|-----------------------------------------------------------------------------------------------|------------------------------------------------------|
-| `Deposit`    | id already in `seen_tx` → `Duplicate`; add id to `seen_tx`; locked → `Locked`; overflow → `Overflow` | `available += amt`; store `Deposit{state: Normal}`   |
+| `Deposit`    | id already in `seen_tx` → `Duplicate`; add id to `seen_tx`; locked → `Locked`; `available + amt` or `available + amt + held` overflows → `Overflow` | `available += amt`; store `Deposit{state: Normal}`   |
 | `Withdrawal` | id already in `seen_tx` → `Duplicate`; add id to `seen_tx`; locked → `Locked`; `available < amt` → `InsufficientFunds` | `available -= amt`                                   |
 | `Dispute`    | not in `deposits` → `NotFound`; client ≠ owner → `ClientMismatch`; state ≠ `Normal` → `InvalidState`; overflow | `available -= amt`, `held += amt`, state `Disputed`  |
 | `Resolve`    | `NotFound`; `ClientMismatch`; state ≠ `Disputed` → `InvalidState`; overflow                    | `held -= amt`, `available += amt`, state `Resolved`  |
 | `Chargeback` | `NotFound`; `ClientMismatch`; state ≠ `Disputed` → `InvalidState`; overflow                    | `held -= amt`, `locked = true`, state `ChargedBack`  |
 
-- All arithmetic uses `checked_add` and `checked_sub`. On overflow, the account is left unchanged.
+- All arithmetic uses `checked_add` and `checked_sub`, computed before anything is changed, so on overflow the account is left unchanged. The exception is the withdrawal: it uses plain `available -= amt`, which can't overflow because the `available >= amt` check just passed.
+- The deposit's second check (`+ held`) makes sure `total()`, a plain addition, can never overflow.
 - **Invariants**: `total == available + held` holds by construction. `held >= 0` always holds, because held only grows by a deposit's amount and only shrinks by that same amount.
 - **Memory**: the program streams the file, so memory is O(accounts + deposits + seen ids). The input file itself is never held in memory.
 
@@ -262,8 +277,8 @@ thiserror = "2"
 ### 4.1 Test layout
 
 - **Unit tests** go in `engine.rs`, built directly from `Tx` values, and in `transaction.rs`, testing `TryFrom` validation. They assert on the exact `TxError` and `RowError` variants.
-- **Fixture tests** are in `tests/cli.rs`. There is a single test that loops over `tests/fixtures/*.input.csv`. For each file it runs the binary via `Command::new(env!("CARGO_BIN_EXE_payments-engine"))`, checks that the exit code is `0`, and compares stdout byte-for-byte with the matching `X.expected.csv`. It collects every mismatch and fails once, naming each failing fixture.
-- **Exit-code tests** are in `tests/cli.rs` and cover the cases with a non-zero exit. Each checks the exit code and that stdout is empty.
+- **Fixture tests** are in `tests/cli.rs`. There is one fixture pair per section 4.2–4.7: `deposit_withdrawal`, `dispute`, `resolve_chargeback`, `locked`, `precision` and `validation`. Each pair holds all of its section's cases. Each case uses its own client ids and its own tx id range (case k uses tx `k*100+…`), because tx ids are global across a file. "header only" cases add no row to the expected output. The 4.8 fixtures are `header_only` (C5), `basic` (C6) and `mixed` (C7). There is a single test that loops over `tests/fixtures/*.input.csv`. It counts the fixtures it ran and fails if there were none. For each file it runs the binary via `Command::new(env!("CARGO_BIN_EXE_payments-engine"))`, checks that the exit code is `0`, and compares stdout byte-for-byte with the matching `X.expected.csv`. It collects every mismatch and fails once, naming each failing fixture.
+- **Exit-code tests** are in `tests/cli.rs` and cover the cases with a non-zero exit (C1–C4), with their inputs in `tests/fatal/`. Each checks the exit code, that stdout is empty, and the expected text on stderr. A separate test runs the `mixed` fixture and checks that stderr isn't empty (C7).
 
 In the cases below, the header row is left out of the inputs. Expected rows are `client,available,held,total,locked`. "header only" means the output is just the header line.
 
@@ -347,7 +362,7 @@ In the cases below, the header row is left out of the inputs. Expected rows are 
 | ID   | Scenario                                       | Expected                                                     |
 |------|------------------------------------------------|--------------------------------------------------------------|
 | C1   | no argument                                    | exit `1`, usage on stderr, stdout empty                      |
-| C2   | non-existent file                              | exit `1`, stdout empty                                       |
+| C2   | non-existent file                              | exit `1`, file path on stderr, stdout empty                  |
 | C3   | empty file (0 bytes)                           | exit `1`, "missing header", stdout empty                     |
 | C4   | wrong header (`kind,client,tx,amount`)         | exit `1`, "invalid header", stdout empty                     |
 | C5   | header-only file (fixture)                     | exit `0`, stdout = `client,available,held,total,locked`      |
