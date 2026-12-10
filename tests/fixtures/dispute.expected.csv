@@ -1,0 +1,12 @@
+client,available,held,total,locked
+1,5,10,15,false
+2,10,0,10,false
+3,6,0,6,false
+4,10,0,10,false
+5,0,0,0,true
+6,10,0,10,false
+7,0,10,10,false
+8,-8,10,2,false
+9,0,10,10,false
+10,10,0,10,false
+60,0,0,0,false

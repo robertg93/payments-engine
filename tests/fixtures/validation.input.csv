@@ -1,0 +1,20 @@
+type, client, tx, amount
+ deposit , 1 , 101 , 1.5 
+deposit,2,201,10
+deposit,2,202,5
+dispute,2,201
+dispute,2,202,
+deposit,3,301,1.12345
+deposit,70000,401,10
+deposit,4,4294967296,10
+deposit,-1,402,10
+deposit,abc,403,10
+transfer,5,501,10
+Deposit,5,502,10
+deposit,6,601,
+withdrawal,6,602
+deposit,7,701,10,foo
+deposit,8,800,1ÿ
+deposit,8,801,10
+withdrawal,9,901,5
+deposit,10,1001,-5

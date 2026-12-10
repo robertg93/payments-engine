@@ -1,0 +1,16 @@
+type,client,tx,amount
+deposit,1,101,0.1
+deposit,1,102,0.2
+deposit,2,201,0.0001
+deposit,2,202,0.0001
+deposit,2,203,0.0001
+deposit,2,204,0.0001
+deposit,30,301,1.0
+deposit,31,302,1.5000
+deposit,32,303,1.50
+withdrawal,32,304,1.5
+dispute,33,399,
+deposit,4,401,1.00000
+deposit,53,501,1
+deposit,51,502,1
+deposit,52,503,1
