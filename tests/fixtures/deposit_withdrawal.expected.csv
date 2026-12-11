@@ -7,5 +7,6 @@ client,available,held,total,locked
 7,10,0,10,false
 8,8,0,8,false
 9,0,10,10,false
+10,10,0,10,false
 70,0,0,0,false
 80,15,0,15,false

@@ -3,7 +3,9 @@ mod engine;
 mod transaction;
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::File;
+use std::path::Path;
 use std::{env, io, process};
 
 use engine::Engine;
@@ -16,11 +18,12 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<OsString> = env::args_os().collect();
     if args.len() != 2 {
         return Err("usage: payments-engine <transactions.csv>".into());
     }
-    let file = File::open(&args[1]).map_err(|e| format!("{}: {e}", args[1]))?;
+    let path = Path::new(&args[1]);
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
 
     let mut engine = Engine::default();
     for item in csv_io::read(file)? {

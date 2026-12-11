@@ -85,7 +85,7 @@ impl Engine {
             .available
             .checked_add(amount)
             .ok_or(TxError::Overflow { tx })?;
-        //check if total overflows
+        // Checked only so that total() (available + held) can never overflow.
         available
             .checked_add(account.held)
             .ok_or(TxError::Overflow { tx })?;
@@ -245,6 +245,16 @@ mod tests {
         );
         assert_eq!(balances(&engine, 1), (dec(0), dec(0), dec(0), false));
         assert_eq!(balances(&engine, 2), (dec(0), dec(0), dec(0), false));
+    }
+
+    #[test]
+    fn withdrawal_reusing_deposit_id_is_duplicate() {
+        let mut engine = engine_with(vec![deposit(1, 1, 10)]);
+        assert_eq!(
+            engine.process(withdrawal(1, 1, 5)),
+            Err(TxError::Duplicate(1))
+        );
+        assert_eq!(balances(&engine, 1), (dec(10), dec(0), dec(10), false));
     }
 
     #[test]

@@ -12,7 +12,7 @@ A Rust CLI that reads a CSV file of client transactions, processes them in order
 cargo run -- transactions.csv > accounts.csv
 ```
 
-- The program takes exactly one argument: the path to the input CSV.
+- The program takes exactly one argument: the path to the input CSV. The path doesn't have to be valid UTF-8.
 - The output CSV goes to **stdout**. Errors and logs go to **stderr**.
 - Exit code `0` means the file was processed, even if some rows were skipped. Exit code `1` means a fatal error.
 
@@ -32,7 +32,7 @@ withdrawal, 2, 5, 3.0
 | `type`   | string            | `deposit`, `withdrawal`, `dispute`, `resolve`, `chargeback` |
 | `client` | `u16`             | client id                                                   |
 | `tx`     | `u32`             | transaction id, unique                                      |
-| `amount` | decimal, ≤ 4 dp   | required for deposit/withdrawal; empty or missing otherwise |
+| `amount` | decimal, ≤ 4 dp, ≤ 10^14 | required for deposit/withdrawal; empty or missing otherwise |
 
 - Values and headers may have whitespace around them.
 - Rows are in chronological order. Client ids are not in any order.
@@ -81,6 +81,7 @@ Dispute, resolve and chargeback rows that refer to a tx that doesn't exist, or t
 ### Input validation
 9. A malformed row is **logged to stderr and skipped**. Processing continues.
 10. Amounts must be `> 0` and have **at most 4 decimal places**. Longer amounts are **rejected, not rounded**. The check uses the scale as written, so `1.00000` is rejected.
+    Amounts must also be **at most `10^14`** (`MAX_AMOUNT`). A larger amount is a malformed row. Each deposit has its own `u32` tx id, so every balance stays within `2^32 × 10^14 ≈ 4.3 × 10^23`. With 4 decimals that needs at most 28 digits, which `Decimal` holds exactly, so sums never round. The cap also catches amounts that `Decimal` parsing would round, such as `79228162514264337593543950335.4`.
 11. Type names must be **exact lowercase**. `Deposit` is an unknown type.
 12. A row with **more than 4 fields** is malformed. A row with fewer than 3 fields fails to parse and is malformed.
 13. A `client` outside `u16`, or a `tx` outside `u32`, negative or non-numeric, makes the row malformed.
@@ -130,8 +131,8 @@ after the last row: Engine::accounts() (BTreeMap order) ──csv::Writer──�
 
 - `main()` calls `run()`. On `Err`, it prints the error to stderr and exits `1`.
 - `run() -> Result<(), Box<dyn Error>>`:
-  1. Check the arguments: there must be exactly one. Otherwise return a usage message.
-  2. Open the file. If that fails, the error message includes the file path.
+  1. Check the arguments with `env::args_os()`, so a non-UTF-8 path doesn't panic: there must be exactly one. Otherwise return a usage message.
+  2. Open the file. If that fails, the error message includes the file path (`Path::display`).
   3. Loop over `csv_io::read(file)`:
      ```rust
      for item in csv_io::read(file)? {
@@ -174,12 +175,15 @@ enum RowError {
     MissingAmount,
     NonPositiveAmount(Decimal),
     TooManyDecimals(Decimal),
+    AmountTooLarge(Decimal),
 }
+
+const MAX_AMOUNT: u64 = 100_000_000_000_000;   // compared as Decimal::from(MAX_AMOUNT)
 ```
 
 `TryFrom<RawRecord> for Tx` does the following:
 - It matches `tx_type` exactly against the 5 type names.
-- For deposit and withdrawal, the amount must be `Some`, `> 0`, and `scale() <= 4`.
+- For deposit and withdrawal, the amount must be `Some`, `> 0`, `<= MAX_AMOUNT`, and `scale() <= 4`, checked in that order.
 - For dispute, resolve and chargeback, the amount is dropped.
 
 ### 3.4 `csv_io.rs`
@@ -254,12 +258,17 @@ The engine never logs. Every method first runs `accounts.entry(client).or_defaul
 
 - All arithmetic uses `checked_add` and `checked_sub`, computed before anything is changed, so on overflow the account is left unchanged. The exception is the withdrawal: it uses plain `available -= amt`, which can't overflow because the `available >= amt` check just passed.
 - The deposit's second check (`+ held`) makes sure `total()`, a plain addition, can never overflow.
+- With `MAX_AMOUNT` (rule 10), overflow and rounding can't happen for any input file. The checked arithmetic and `TxError::Overflow` stay as a defensive guard for `Tx` values built directly, as in the P6 unit test.
 - **Invariants**: `total == available + held` holds by construction. `held >= 0` always holds, because held only grows by a deposit's amount and only shrinks by that same amount.
 - **Memory**: the program streams the file, so memory is O(accounts + deposits + seen ids). The input file itself is never held in memory.
 
 ### 3.6 Crates
 
 ```toml
+[package]
+edition = "2024"
+rust-version = "1.85"    # minimum for edition 2024
+
 [dependencies]
 csv = "1"
 serde = { version = "1", features = ["derive"] }
@@ -295,6 +304,7 @@ In the cases below, the header row is left out of the inputs. Expected rows are 
 | DW7  | same id from another client is a duplicate     | `deposit,1,1,10` · `deposit,2,1,5`                                       | `1,10,0,10,false` · `2,0,0,0,false`        |
 | DW8  | interleaved clients are independent            | `deposit,1,1,10` · `deposit,2,2,20` · `withdrawal,1,3,3` · `withdrawal,2,4,5` · `deposit,1,5,1` | `1,8,0,8,false` · `2,15,0,15,false` |
 | DW9  | withdrawal blocked by held funds               | `deposit,1,1,10` · `dispute,1,1,` · `withdrawal,1,2,5`                   | `1,0,10,10,false`                          |
+| DW10 | withdrawal reusing a deposit's id is a duplicate | `deposit,1,1,10` · `withdrawal,1,1,5`                                  | `1,10,0,10,false`                          |
 
 ### 4.3 Dispute
 
@@ -356,6 +366,9 @@ In the cases below, the header row is left out of the inputs. Expected rows are 
 | V8   | invalid UTF-8 row skipped, processing continues | row containing byte `0xFF` · `deposit,1,2,10`                           | `1,10,0,10,false`                          |
 | V9   | engine-rejected row creates the account        | `withdrawal,1,1,5`                                                       | `1,0,0,0,false`                            |
 | V10  | parse-failed row creates no account            | `deposit,1,1,-5`                                                         | header only                                |
+| V11  | amount above `10^14` rejected, `10^14` accepted | `deposit,1,1,100000000000000` · `deposit,1,2,100000000000000.0001` · `withdrawal,1,3,100000000000001` · `deposit,1,4,79228162514264337593543950335.4` | `1,100000000000000,0,100000000000000,false` |
+| V12  | trailing comma makes 5 fields → rejected       | `deposit,1,1,10,`                                                        | header only                                |
+| V13  | CRLF line endings accepted                     | `deposit,1,1,10\r\n` · `withdrawal,1,2,4\r\n`                          | `1,6,0,6,false`                            |
 
 ### 4.8 CLI
 

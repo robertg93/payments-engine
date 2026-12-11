@@ -1,6 +1,13 @@
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
+/// Largest accepted deposit or withdrawal amount: 10^14.
+///
+/// Each deposit has its own `u32` tx id, so every balance stays within
+/// 2^32 * 10^14 (about 4.3 * 10^23). With 4 decimals that needs at most
+/// 28 digits, which `Decimal` holds exactly, so sums never round.
+const MAX_AMOUNT: u64 = 100_000_000_000_000;
+
 #[derive(Deserialize)]
 pub struct RawRecord {
     #[serde(rename = "type")]
@@ -51,6 +58,8 @@ pub enum RowError {
     NonPositiveAmount(Decimal),
     #[error("more than 4 decimal places: {0}")]
     TooManyDecimals(Decimal),
+    #[error("amount above {MAX_AMOUNT}: {0}")]
+    AmountTooLarge(Decimal),
 }
 
 impl TryFrom<RawRecord> for Tx {
@@ -86,6 +95,9 @@ fn valid_amount(amount: Option<Decimal>) -> Result<Decimal, RowError> {
     let amount = amount.ok_or(RowError::MissingAmount)?;
     if amount <= Decimal::ZERO {
         return Err(RowError::NonPositiveAmount(amount));
+    }
+    if amount > Decimal::from(MAX_AMOUNT) {
+        return Err(RowError::AmountTooLarge(amount));
     }
     if amount.scale() > 4 {
         return Err(RowError::TooManyDecimals(amount));
@@ -176,6 +188,25 @@ mod tests {
         assert!(matches!(
             Tx::try_from(raw("deposit", Some("1.00000"))),
             Err(RowError::TooManyDecimals(_))
+        ));
+    }
+
+    #[test]
+    fn amount_above_max() {
+        assert!(Tx::try_from(raw("deposit", Some("100000000000000"))).is_ok());
+        assert!(Tx::try_from(raw("withdrawal", Some("100000000000000"))).is_ok());
+        assert!(matches!(
+            Tx::try_from(raw("deposit", Some("100000000000000.0001"))),
+            Err(RowError::AmountTooLarge(_))
+        ));
+        assert!(matches!(
+            Tx::try_from(raw("withdrawal", Some("100000000000001"))),
+            Err(RowError::AmountTooLarge(_))
+        ));
+        // Parsing rounds this to scale 0, so only the max check rejects it.
+        assert!(matches!(
+            Tx::try_from(raw("deposit", Some("79228162514264337593543950335.4"))),
+            Err(RowError::AmountTooLarge(_))
         ));
     }
 
